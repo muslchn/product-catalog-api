@@ -1,0 +1,9 @@
+.vscode/
+bin/
+local/
+.env
+*.log
+*.out
+coverage.out
+.DS_Store
+Makefile

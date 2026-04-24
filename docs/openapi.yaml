@@ -1,0 +1,646 @@
+openapi: 3.1.0
+
+info:
+  title: Product Catalog API
+  version: 1.0.0
+  description: |
+    Production-grade REST API for managing the Super Indo product catalog.
+
+    ## Features
+    - **CRUD**: Create and retrieve products
+    - **Filtering**: Filter by product `type` (Sayuran, Protein, Buah, Snack)
+    - **Search**: Full-text substring search on product `name`
+    - **Sorting**: Sort by `date`, `price`, or `name` in `asc`/`desc` order
+    - **Pagination**: Keyset (cursor) based bidirectional pagination with `total_count`
+    - **Caching**: Redis-backed list cache with TTL and invalidation on write
+
+    ## Error Format
+    All errors use [RFC 7807 Problem Details](https://www.rfc-editor.org/rfc/rfc7807)
+    with `Content-Type: application/problem+json`.
+
+    ## Cursor Pagination
+    Cursors are opaque, base64url-encoded tokens returned in `meta.next_cursor`
+    and `meta.prev_cursor`. Pass a cursor as the `cursor` (forward) or
+    `prev_cursor` (backward) query parameter.
+    You **cannot** supply both at the same time.
+  contact:
+    name: muslchn
+    url: https://github.com/muslchn/product-catalog-api
+  license:
+    name: MIT
+    identifier: MIT
+
+security: []
+
+servers:
+  - url: http://localhost:8080
+    description: Local development (native)
+  - url: http://localhost:8081
+    description: Local development (Docker Compose)
+
+tags:
+  - name: Health
+    description: Liveness and readiness check
+  - name: Products
+    description: Product catalog management
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: Health check
+      description: Returns `ok` when the server is running and able to accept requests.
+      responses:
+        "200":
+          description: Server is healthy
+          content:
+            text/plain:
+              schema:
+                type: string
+                enum: [ok]
+              example: ok
+        "503":
+          description: Server is unavailable (e.g. database unreachable)
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: service unavailable
+
+  /products:
+    post:
+      operationId: createProduct
+      tags: [Products]
+      summary: Create a product
+      description: |
+        Creates a new product in the catalog. The `type` field is case-insensitive
+        on input and normalised to title-case on storage (e.g. `sayuran` → `Sayuran`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProductRequest"
+            examples:
+              sayuran:
+                summary: Vegetable product
+                value:
+                  name: Bayam
+                  type: Sayuran
+                  price: 8000
+              protein:
+                summary: Protein product
+                value:
+                  name: Ayam Fillet
+                  type: protein
+                  price: 55000
+      responses:
+        "201":
+          description: Product created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateProductResponse"
+              example:
+                error: false
+                message: product created
+                data:
+                  id: e9a9c15a-b2cc-4a29-a5de-319f95596ef3
+                  name: Bayam
+                  type: Sayuran
+                  price: 8000
+                  created_at: "2026-04-23T10:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+    get:
+      operationId: listProducts
+      tags: [Products]
+      summary: List products
+      description: |
+        Returns a paginated list of products with optional filtering, searching,
+        and sorting. Results default to newest-first (`sort=date&order=desc`).
+
+        ### Sorting
+        | `sort` value | Sorts by |
+        |---|---|
+        | `date` (default) | `created_at` descending |
+        | `price` | `price` |
+        | `name` | `name` (case-insensitive) |
+
+        ### Cursor Pagination
+        Use `limit` to control page size (1–100, default 20).
+        The response `meta` object contains `next_cursor` and `prev_cursor` tokens.
+        Pass one of these back (never both) on the next request to page forward or
+        backward through results.
+      parameters:
+        - $ref: "#/components/parameters/search"
+        - $ref: "#/components/parameters/type"
+        - $ref: "#/components/parameters/sort"
+        - $ref: "#/components/parameters/order"
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - $ref: "#/components/parameters/prev_cursor"
+      responses:
+        "200":
+          description: Paginated list of products
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListProductsResponse"
+              examples:
+                default:
+                  summary: First page (2 items)
+                  value:
+                    error: false
+                    data:
+                      - id: e9a9c15a-b2cc-4a29-a5de-319f95596ef3
+                        name: Bayam
+                        type: Sayuran
+                        price: 8000
+                        created_at: "2026-04-19T16:28:50Z"
+                      - id: 4288bdb9-6d6a-4f81-8d7f-3734f4f8e5cb
+                        name: Ayam Fillet
+                        type: Protein
+                        price: 55000
+                        created_at: "2026-04-20T16:28:50Z"
+                    meta:
+                      limit: 2
+                      total_count: 4
+                      next_cursor: "eyJzb3J0X2J5IjoiY3JlYXRlZF9hdCIsIm9yZGVyIjoiZGVzYyIsInNvcnRfdmFsdWUiOiIyMDI2LTA0LTIzVDE2OjI4OjUwWiIsImlkIjoiMTZlMTQ1OTEtYTE1My00ZjVhLThlNWUtYjQ5ZjZmMmYyNzVlIn0"
+                      prev_cursor: ""
+                empty:
+                  summary: No results
+                  value:
+                    error: false
+                    data: []
+                    meta:
+                      limit: 20
+                      total_count: 0
+                      next_cursor: ""
+                      prev_cursor: ""
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /products/{id}:
+    get:
+      operationId: getProductById
+      tags: [Products]
+      summary: Get a product by ID
+      description: Retrieves a single product by its UUID primary key.
+      parameters:
+        - $ref: "#/components/parameters/productId"
+      responses:
+        "200":
+          description: Product found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetProductResponse"
+              example:
+                error: false
+                data:
+                  id: e9a9c15a-b2cc-4a29-a5de-319f95596ef3
+                  name: Bayam
+                  type: Sayuran
+                  price: 8000
+                  created_at: "2026-04-19T16:28:50Z"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+components:
+  schemas:
+    # ─── Domain ──────────────────────────────────────────────────────────────
+
+    Product:
+      type: object
+      description: A product in the Super Indo catalog.
+      required:
+        - id
+        - name
+        - type
+        - price
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique product identifier (UUID v4).
+          examples:
+            - e9a9c15a-b2cc-4a29-a5de-319f95596ef3
+        name:
+          type: string
+          description: Product display name.
+          minLength: 1
+          maxLength: 255
+          examples:
+            - Bayam
+        type:
+          $ref: "#/components/schemas/ProductType"
+        price:
+          type: number
+          format: double
+          description: Product price in Indonesian Rupiah (IDR). Must be greater than 0.
+          exclusiveMinimum: 0
+          examples:
+            - 8000
+        created_at:
+          type: string
+          format: date-time
+          description: ISO 8601 UTC timestamp of when the product was created.
+          examples:
+            - "2026-04-19T16:28:50.290370Z"
+
+    ProductType:
+      type: string
+      description: |
+        Product category. Case-insensitive on input, stored in title-case.
+      enum:
+        - Sayuran
+        - Protein
+        - Buah
+        - Snack
+      examples:
+        - Sayuran
+
+    # ─── Requests ─────────────────────────────────────────────────────────────
+
+    CreateProductRequest:
+      type: object
+      description: Payload for creating a new product. Unknown fields are rejected.
+      required:
+        - name
+        - type
+        - price
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: Product display name. Must not be empty or whitespace-only.
+          minLength: 1
+          maxLength: 255
+          examples:
+            - Bayam
+        type:
+          type: string
+          description: |
+            Product category. Case-insensitive — `sayuran`, `SAYURAN`, and `Sayuran`
+            are all valid and normalised to `Sayuran` on storage.
+          enum:
+            - Sayuran
+            - sayuran
+            - Protein
+            - protein
+            - Buah
+            - buah
+            - Snack
+            - snack
+          examples:
+            - Sayuran
+        price:
+          type: number
+          format: double
+          description: Price in IDR. Must be strictly greater than 0.
+          exclusiveMinimum: 0
+          examples:
+            - 8000
+
+    # ─── Responses ────────────────────────────────────────────────────────────
+
+    CreateProductResponse:
+      type: object
+      required:
+        - error
+        - message
+        - data
+      properties:
+        error:
+          type: boolean
+          enum: [false]
+          description: Always `false` on success.
+        message:
+          type: string
+          examples:
+            - product created
+        data:
+          $ref: "#/components/schemas/Product"
+
+    GetProductResponse:
+      type: object
+      required:
+        - error
+        - data
+      properties:
+        error:
+          type: boolean
+          enum: [false]
+          description: Always `false` on success.
+        data:
+          $ref: "#/components/schemas/Product"
+
+    ListProductsResponse:
+      type: object
+      required:
+        - error
+        - data
+        - meta
+      properties:
+        error:
+          type: boolean
+          enum: [false]
+          description: Always `false` on success.
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Product"
+          description: Page of products matching the query.
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
+
+    PaginationMeta:
+      type: object
+      description: Cursor-based pagination metadata.
+      required:
+        - limit
+        - total_count
+      properties:
+        limit:
+          type: integer
+          description: Number of items requested per page.
+          minimum: 1
+          maximum: 100
+          examples:
+            - 20
+        total_count:
+          type: integer
+          format: int64
+          description: Total number of products matching the current filter/search.
+          minimum: 0
+          examples:
+            - 4
+        next_cursor:
+          type: string
+          description: |
+            Opaque base64url token. Pass as `cursor` query parameter to retrieve
+            the next page. Empty string when there is no next page.
+          examples:
+            - "eyJzb3J0X2J5IjoiY3JlYXRlZF9hdCIsIm9yZGVyIjoiZGVzYyIsInNvcnRfdmFsdWUiOiIyMDI2LTA0LTIzVDE2OjI4OjUwWiIsImlkIjoiMTZlMTQ1OTEtYTE1My00ZjVhLThlNWUtYjQ5ZjZmMmYyNzVlIn0"
+        prev_cursor:
+          type: string
+          description: |
+            Opaque base64url token. Pass as `prev_cursor` query parameter to retrieve
+            the previous page. Empty string when there is no previous page.
+          examples:
+            - ""
+
+    # ─── Error (RFC 7807) ─────────────────────────────────────────────────────
+
+    Problem:
+      type: object
+      description: |
+        [RFC 7807 Problem Details](https://www.rfc-editor.org/rfc/rfc7807) error object.
+        Returned with `Content-Type: application/problem+json`.
+      required:
+        - type
+        - title
+        - status
+        - detail
+      properties:
+        type:
+          type: string
+          description: URI reference identifying the problem type.
+          examples:
+            - about:blank
+        title:
+          type: string
+          description: Short, human-readable summary of the problem.
+          examples:
+            - Bad Request
+        status:
+          type: integer
+          description: HTTP status code.
+          examples:
+            - 400
+        detail:
+          type: string
+          description: Human-readable explanation specific to this occurrence.
+          examples:
+            - "type must be one of: Sayuran, Protein, Buah, Snack"
+        instance:
+          type: string
+          description: URI reference of the specific request that caused the problem.
+          examples:
+            - /products
+
+  # ─── Parameters ─────────────────────────────────────────────────────────────
+
+  parameters:
+    productId:
+      name: id
+      in: path
+      required: true
+      description: UUID of the product.
+      schema:
+        type: string
+        format: uuid
+      example: e9a9c15a-b2cc-4a29-a5de-319f95596ef3
+
+    search:
+      name: search
+      in: query
+      required: false
+      description: |
+        Case-insensitive substring match on `name`.
+        Returns all products whose name contains the given string.
+      schema:
+        type: string
+        minLength: 1
+      example: Ayam
+
+    type:
+      name: type
+      in: query
+      required: false
+      description: |
+        Filter products to a single category. Case-insensitive
+        (`sayuran` and `Sayuran` are equivalent).
+      schema:
+        $ref: "#/components/schemas/ProductType"
+      example: Sayuran
+
+    sort:
+      name: sort
+      in: query
+      required: false
+      description: |
+        Field to sort by. Defaults to `date` (newest first).
+
+        | Value | Sorts by |
+        |---|---|
+        | `date` | `created_at` |
+        | `price` | `price` |
+        | `name` | `name` (case-insensitive) |
+      schema:
+        type: string
+        enum:
+          - date
+          - price
+          - name
+        default: date
+      example: price
+
+    order:
+      name: order
+      in: query
+      required: false
+      description: Sort direction. Defaults to `desc`.
+      schema:
+        type: string
+        enum:
+          - asc
+          - desc
+        default: desc
+      example: asc
+
+    limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items to return. Clamped to 1–100.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      example: 10
+
+    cursor:
+      name: cursor
+      in: query
+      required: false
+      description: |
+        Forward pagination cursor. Opaque token from `meta.next_cursor` of a
+        previous response. Mutually exclusive with `prev_cursor`.
+      schema:
+        type: string
+      example: "eyJzb3J0X2J5IjoiY3JlYXRlZF9hdCIsIm9yZGVyIjoiZGVzYyIsInNvcnRfdmFsdWUiOiIyMDI2LTA0LTIzVDE2OjI4OjUwWiIsImlkIjoiMTZlMTQ1OTEtYTE1My00ZjVhLThlNWUtYjQ5ZjZmMmYyNzVlIn0"
+
+    prev_cursor:
+      name: prev_cursor
+      in: query
+      required: false
+      description: |
+        Backward pagination cursor. Opaque token from `meta.prev_cursor` of a
+        previous response. Mutually exclusive with `cursor`.
+      schema:
+        type: string
+      example: "eyJzb3J0X2J5IjoiY3JlYXRlZF9hdCIsIm9yZGVyIjoiYXNjIiwic29ydF92YWx1ZSI6IjIwMjYtMDQtMTlUMTY6Mjg6NTBaIiwiaWQiOiJlOWE5YzE1YS1iMmNjLTRhMjktYTVkZS0zMTlmOTU1OTZlZjMifQ"
+
+  # ─── Reusable responses ───────────────────────────────────────────────────
+
+  responses:
+    BadRequest:
+      description: |
+        The request was malformed or failed validation.
+        Common causes:
+        - Missing required field (`name`, `type`, or `price`)
+        - `type` is not one of: `Sayuran`, `Protein`, `Buah`, `Snack`
+        - `price` is zero or negative
+        - Unknown fields in request body
+        - `cursor` and `prev_cursor` supplied together
+        - Invalid base64url cursor value
+        - Invalid `sort` or `order` query parameter
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            missingName:
+              summary: Missing required field
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: "name is required"
+                instance: /products
+            invalidType:
+              summary: Invalid product type
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: "type must be one of: Sayuran, Protein, Buah, Snack"
+                instance: /products
+            negativePrice:
+              summary: Price constraint violated
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: "price must be greater than 0"
+                instance: /products
+            invalidJSON:
+              summary: Malformed JSON body
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: invalid request body
+                instance: /products
+            unknownField:
+              summary: Unknown field in body
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: invalid request body
+                instance: /products
+            cursorConflict:
+              summary: cursor and prev_cursor used together
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: "cursor and prev_cursor cannot be used together"
+                instance: /products
+            invalidCursor:
+              summary: Malformed cursor token
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: invalid cursor
+                instance: /products
+            invalidSort:
+              summary: Invalid sort field
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: "sort must be one of: date, price, name"
+                instance: /products
+
+    NotFound:
+      description: The requested product does not exist, or the provided ID is not a valid UUID.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            notFound:
+              summary: Product not found
+              value:
+                type: about:blank
+                title: Not Found
+                status: 404
+                detail: "product 550e8400-e29b-41d4-a716-000000000000 not found"
+                instance: /products/550e8400-e29b-41d4-a716-000000000000
+            invalidId:
+              summary: Invalid UUID format
+              value:
+                type: about:blank
+                title: Not Found
+                status: 404
+                detail: "product not-a-valid-uuid not found"
+                instance: /products/not-a-valid-uuid

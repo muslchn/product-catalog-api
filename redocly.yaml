@@ -1,0 +1,8 @@
+extends:
+  - recommended
+
+rules:
+  # Localhost servers are intentional — this is a local-development API.
+  no-server-example.com: off
+  # Health endpoint has no 4XX response by design — it either returns 200 ok or is unreachable.
+  operation-4xx-response: off
